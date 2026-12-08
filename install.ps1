@@ -19,10 +19,11 @@
 #   2. Installs python3 via winget
 #   3. Installs Node.js via winget
 #   4. Installs GitHub CLI (gh) via winget
-#   5. Installs VS Code via winget
-#   6. Installs the Claude Code extension
+#   5+6. Installs your workbench, chosen at the start:
+#        app    (default): Claude desktop app + Claude Code CLI, T3 Code optional
+#        vscode:           VS Code + the Claude Code extension
 #   7. Logs you into GitHub (browser opens)
-#   8. Clones the private aedifion-AI-OS repo and opens VS Code
+#   8. Clones the private aedifion-AI-OS repo and opens the workbench
 #   9. If a Cockpit-style workspace exists at $HOME/AI-OS (or $env:COCKPIT_PATH),
 #      backs it up and migrates personal skills, agents, projects, memory,
 #      .env, MCP, settings into the new Foundation workspace.
@@ -31,9 +32,16 @@
 # Step 8 is also idempotent: if the Foundation already has personal content
 # (.claude/skills/*-priv/ or personal-*/) the migration is skipped.
 #
-# Pass -Yes to auto-accept all prompts.
+# Switches:
+#   -Yes      auto-accept all prompts (workbench defaults to the Claude app)
+#   -App      Claude desktop app path (default)
+#   -VSCode   VS Code path
+#   -WithT3   also install T3 Code (app path; asked interactively otherwise)
+#   -NoT3     skip T3 Code without asking
+# The one-liner cannot pass switches, so the workbench can also be preset via
+# $env:AIOS_WORKBENCH = "app" | "vscode" before running it.
 
-param([switch]$Yes)
+param([switch]$Yes, [switch]$App, [switch]$VSCode, [switch]$WithT3, [switch]$NoT3)
 
 $ErrorActionPreference = "Stop"
 
@@ -103,6 +111,27 @@ Expected time: 5-10 minutes.
 if (-not $Yes) {
     Read-Host "Press Enter to continue, Ctrl+C to abort"
 }
+
+# --- Workbench choice ------------------------------------
+$Workbench = $env:AIOS_WORKBENCH
+if ($App) { $Workbench = "app" }
+if ($VSCode) { $Workbench = "vscode" }
+if ([string]::IsNullOrWhiteSpace($Workbench)) {
+    if ($Yes) {
+        $Workbench = "app"
+    } else {
+        Write-Host ""
+        Write-Host "How do you want to work with the AI-OS?"
+        Write-Host "  [1] Claude desktop app, optionally plus T3 Code   (default, recommended)"
+        Write-Host "  [2] VS Code with the Claude Code extension"
+        $choice = Read-Host "  → Choose 1 or 2 [1]"
+        $Workbench = if ($choice -eq "2") { "vscode" } else { "app" }
+    }
+}
+if ($Workbench -notin @("app", "vscode")) {
+    AbortMsg "AIOS_WORKBENCH must be 'app' or 'vscode', got: $Workbench"
+}
+Info "Workbench: $Workbench"
 
 # Ensure winget is available
 if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
@@ -245,11 +274,69 @@ Winget-Install -pkg "OpenJS.NodeJS.LTS" -tool "node"
 Step 4 "GitHub CLI (gh)"
 Winget-Install -pkg "GitHub.cli" -tool "gh"
 
-# ─── 5/9 VS Code ──────────────────────────────────────────
+# Fail-soft winget install for GUI apps (no CLI to probe). Returns $true when
+# the app is installed afterwards; a failure warns instead of aborting.
+function Winget-InstallApp {
+    param([string]$pkg, [string]$name, [string]$manualUrl)
+    Invoke-Native { winget list --id $pkg --exact --accept-source-agreements 2>&1 } | Out-Null
+    if ($LASTEXITCODE -eq 0) { Ok "$name already installed"; return $true }
+    Info "installing $name ..."
+    # Out-Host: show progress without leaking winget output into the return value.
+    Invoke-Native { winget install --id $pkg --exact --accept-source-agreements --accept-package-agreements } | Out-Host
+    if ($LASTEXITCODE -eq 0) { Ok "$name installed"; return $true }
+    Warn "$name install failed (non-fatal). Download it manually: $manualUrl"
+    return $false
+}
+
+$T3Installed = $false
+if ($Workbench -eq "app") {
+# ─── 5/9 Claude desktop app (app path) ────────────────────
+Step 5 "Claude desktop app"
+Winget-InstallApp -pkg "Anthropic.Claude" -name "Claude app" -manualUrl "https://claude.com/download" | Out-Null
+
+# ─── 6/9 Claude Code CLI + optional T3 Code (app path) ────
+Step 6 "Claude Code CLI (+ optional T3 Code)"
+# The CLI powers the terminal, headless pipelines and T3 Code. The Claude app's
+# Code tab works without it, so a failure here warns instead of aborting.
+$localBin = Join-Path $env:USERPROFILE ".local\bin"
+if (Get-Command claude -ErrorAction SilentlyContinue) {
+    Ok "Claude Code CLI already installed"
+} else {
+    Info "installing the Claude Code CLI (official Anthropic installer) ..."
+    # Run it in a child process so an `exit` inside it cannot end this installer.
+    try {
+        $cliInstaller = Join-Path $env:TEMP "claude-install.ps1"
+        Invoke-RestMethod https://claude.ai/install.ps1 -OutFile $cliInstaller
+        $psExe = (Get-Process -Id $PID).Path
+        Invoke-Native { & $psExe -NoProfile -ExecutionPolicy Bypass -File $cliInstaller }
+    } catch {
+        Warn "CLI install failed (non-fatal): $($_.Exception.Message)"
+    }
+    Refresh-Path
+    if ((Test-Path (Join-Path $localBin "claude.exe")) -and -not (Get-Command claude -ErrorAction SilentlyContinue)) {
+        $env:PATH = "$localBin;$env:PATH"
+    }
+    if (Get-Command claude -ErrorAction SilentlyContinue) {
+        Ok "Claude Code CLI installed"
+    } else {
+        Warn "Claude Code CLI not found after install. Retry later with:"
+        Warn "    powershell -ExecutionPolicy Bypass -File $WorkspaceDefault\00-system\setup\install-cli.ps1"
+    }
+}
+$installT3 = if ($WithT3) { $true } elseif ($NoT3 -or $Yes) { $false } else {
+    Ask "Also install T3 Code (third-party beta GUI that runs Claude Code in threads)?"
+}
+if ($installT3) {
+    $T3Installed = Winget-InstallApp -pkg "T3Tools.T3Code" -name "T3 Code" -manualUrl "https://t3.codes/"
+} else {
+    Info "T3 Code skipped (add it later: winget install T3Tools.T3Code)"
+}
+} else {
+# ─── 5/9 VS Code (vscode path) ────────────────────────────
 Step 5 "VS Code"
 Winget-Install -pkg "Microsoft.VisualStudioCode" -tool "code"
 
-# ─── 6/9 Claude Code extension ────────────────────────────
+# ─── 6/9 Claude Code extension (vscode path) ──────────────
 Step 6 "Claude Code extension"
 if (-not (Get-Command code -ErrorAction SilentlyContinue)) {
     Warn "'code' CLI not on PATH yet -- VS Code may need a system restart to register."
@@ -268,6 +355,7 @@ if (-not (Get-Command code -ErrorAction SilentlyContinue)) {
         }
     }
 }
+}  # end workbench branch (steps 5+6)
 
 # ─── 7/9 GitHub auth ──────────────────────────────────────
 Step 7 "GitHub login"
@@ -354,7 +442,9 @@ re-run this installer.
     }
 }
 
-if (Get-Command code -ErrorAction SilentlyContinue) {
+if ($Workbench -eq "app") {
+    Info "Start the Claude app from the Start menu$(if ($T3Installed) { ' (and T3 Code)' }) after the installer finishes."
+} elseif (Get-Command code -ErrorAction SilentlyContinue) {
     Info "opening VS Code at $Workspace ..."
     Invoke-Native { code $Workspace }
     if ($LASTEXITCODE -ne 0) {
@@ -487,14 +577,37 @@ if (Test-FoundationHasPersonalContent $Workspace) {
     }
 }
 
+if ($Workbench -eq "app") {
+    $nextStep = @"
+  Next step -- in the Claude app:
+    1. Sign in with your aedifion account
+    2. Switch to the Code tab and select the folder $Workspace
+    3. Type:  /onboard
+"@
+    if ($T3Installed) {
+        $nextStep += @"
+
+
+  Or in T3 Code: add the project $Workspace,
+  start a thread with Claude and type /onboard.
+  (T3 Code uses the Claude Code CLI: run 'claude' once in a NEW
+  PowerShell window to sign in first.)
+"@
+    }
+} else {
+    $nextStep = @"
+  Next step -- inside VS Code:
+    1. Open the Claude Code sidebar (Anthropic icon on the left)
+    2. Type:  /onboard
+"@
+}
+
 Write-Host @"
 
 ═══════════════════════════════════════════════════════════
   ✓ Installation complete.
 
-  Next step -- inside VS Code:
-    1. Open the Claude Code sidebar (Anthropic icon on the left)
-    2. Type:  /onboard
+$nextStep
 
 ═══════════════════════════════════════════════════════════
 "@

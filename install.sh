@@ -19,10 +19,11 @@
 #   1. Installs Xcode Command Line Tools (macOS only)
 #   2. Installs Homebrew (macOS only)
 #   3. Installs git, python3, gh (GitHub CLI), node (Node.js) via brew
-#   4. Installs VS Code via brew cask
-#   5. Installs the Claude Code extension
+#   4+5. Installs your workbench, chosen at the start:
+#        app    (default): Claude desktop app + Claude Code CLI, T3 Code optional
+#        vscode:           VS Code + the Claude Code extension
 #   6. Logs you into GitHub (browser opens)
-#   7. Clones the private aedifion-AI-OS repo and opens VS Code
+#   7. Clones the private aedifion-AI-OS repo and opens the workbench
 #   8. If a Cockpit-style workspace exists at $HOME/AI-OS (or $COCKPIT_PATH),
 #      backs it up and migrates personal skills, agents, projects, memory,
 #      .env, MCP, settings into the new Foundation workspace.
@@ -31,7 +32,13 @@
 # Step 8 is also idempotent: if the Foundation already has personal content
 # (.claude/skills/*-priv/ or personal-*/) the migration is skipped.
 #
-# Pass --yes to auto-accept all prompts.
+# Flags:
+#   --yes       auto-accept all prompts (workbench defaults to the Claude app)
+#   --app       Claude desktop app path (default)
+#   --vscode    VS Code path
+#   --with-t3   also install T3 Code (app path; asked interactively otherwise)
+#   --no-t3     skip T3 Code without asking
+# The workbench can also be preset via AIOS_WORKBENCH=app|vscode.
 
 set -euo pipefail
 
@@ -42,7 +49,18 @@ COCKPIT_DEFAULT="${HOME}/AI-OS"
 COCKPIT="${COCKPIT_PATH:-$COCKPIT_DEFAULT}"
 
 YES=0
-[ "${1:-}" = "--yes" ] && YES=1
+WORKBENCH="${AIOS_WORKBENCH:-}"
+WITH_T3=""
+for arg in "$@"; do
+  case "$arg" in
+    "--yes")     YES=1 ;;
+    "--app")     WORKBENCH="app" ;;
+    "--vscode")  WORKBENCH="vscode" ;;
+    "--with-t3") WITH_T3=1 ;;
+    "--no-t3")   WITH_T3=0 ;;
+    *) echo "Unknown option: $arg (valid: --yes --app --vscode --with-t3 --no-t3)" >&2; exit 2 ;;
+  esac
+done
 
 step()  { echo ""; echo "▶ $1"; }
 ok()    { echo "  ✓ $1"; }
@@ -66,10 +84,12 @@ esac
 if [ "$OS" = "linux" ]; then
   cat <<'EOF'
 Linux is not yet auto-supported. Install manually:
-  - git ≥ 2.30, python3 ≥ 3.11, VS Code, Claude Code extension, gh CLI
+  - git ≥ 2.30, python3 ≥ 3.11, gh CLI
+  - Claude Code CLI: curl -fsSL https://claude.ai/install.sh | bash
+    (or VS Code with the Claude Code extension)
   - gh auth login
   - gh repo clone aedifion-AI/aedifion-AI-OS ~/aedifion-ai-os
-  - code ~/aedifion-ai-os, then /onboard
+  - cd ~/aedifion-ai-os && claude, then /onboard
 EOF
   exit 0
 fi
@@ -94,10 +114,10 @@ Steps:
   1. Xcode Command Line Tools (if missing)
   2. Homebrew (if missing)
   3. CLI tools: git, python3, GitHub CLI (gh), Node.js
-  4. VS Code
-  5. Claude Code extension
+  4. Your workbench: Claude desktop app (default) or VS Code
+  5. Claude Code: CLI (+ optional T3 Code) or the VS Code extension
   6. GitHub login (browser opens)
-  7. Clone the AI-OS repo and open VS Code
+  7. Clone the AI-OS repo and open your workbench
   8. Migrate from Cockpit (only if a Cockpit-style workspace is found)
 
 🔐 You will be asked for your Mac login password during Homebrew install.
@@ -117,6 +137,25 @@ if [ "$YES" != "1" ]; then
   echo "Press Enter to continue, Ctrl+C to abort..."
   read -r _
 fi
+
+# ─── Workbench choice ────────────────────────────────────
+if [ -z "$WORKBENCH" ]; then
+  if [ "$YES" = "1" ]; then
+    WORKBENCH="app"
+  else
+    cat <<'EOF'
+
+How do you want to work with the AI-OS?
+  [1] Claude desktop app, optionally plus T3 Code   (default, recommended)
+  [2] VS Code with the Claude Code extension
+EOF
+    echo "  → Choose 1 or 2 [1]:"
+    read -r choice
+    case "${choice:-1}" in 2) WORKBENCH="vscode" ;; *) WORKBENCH="app" ;; esac
+  fi
+fi
+case "$WORKBENCH" in app|vscode) : ;; *) abort "AIOS_WORKBENCH must be 'app' or 'vscode', got: $WORKBENCH" ;; esac
+echo "  → Workbench: $WORKBENCH"
 
 # ─── 1. Xcode CLT ────────────────────────────────────────
 step "1/8  Xcode Command Line Tools"
@@ -197,7 +236,59 @@ else
   brew_install node
 fi
 
-# ─── 4. VS Code ──────────────────────────────────────────
+T3_INSTALLED=0
+if [ "$WORKBENCH" = "app" ]; then
+# ─── 4. Claude desktop app (app path) ────────────────────
+step "4/8  Claude desktop app"
+if [ -d "/Applications/Claude.app" ] || brew list --cask claude >/dev/null 2>&1; then
+  ok "already installed"
+else
+  info "installing the Claude desktop app ..."
+  brew install --cask claude \
+    || warn "Claude app install failed (non-fatal). Download it manually: https://claude.com/download"
+fi
+
+# ─── 5. Claude Code CLI + optional T3 Code (app path) ────
+step "5/8  Claude Code CLI (+ optional T3 Code)"
+# The CLI powers the terminal, headless pipelines and T3 Code. The Claude app's
+# Code tab works without it, so a failure here warns instead of aborting.
+export PATH="$HOME/.local/bin:$PATH"
+if command -v claude >/dev/null 2>&1; then
+  ok "Claude Code CLI already installed ($(claude --version 2>/dev/null | head -1))"
+else
+  info "installing the Claude Code CLI (official Anthropic installer) ..."
+  curl -fsSL https://claude.ai/install.sh | bash \
+    || warn "CLI install failed (non-fatal). Retry later: bash ~/aedifion-ai-os/00-system/setup/install-cli.sh"
+fi
+# The native installer puts claude into ~/.local/bin. Make sure new shells see it.
+if command -v claude >/dev/null 2>&1 && ! grep -qs '.local/bin' "$HOME/.zshrc"; then
+  echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$HOME/.zshrc"
+  ok "added ~/.local/bin to PATH in ~/.zshrc"
+fi
+if [ -z "$WITH_T3" ]; then
+  if [ "$YES" = "1" ]; then
+    WITH_T3=0
+  elif ask "Also install T3 Code (third-party beta GUI that runs Claude Code in threads)?"; then
+    WITH_T3=1
+  else
+    WITH_T3=0
+  fi
+fi
+if [ "$WITH_T3" = "1" ]; then
+  if [ -d "/Applications/T3 Code (Beta).app" ] || brew list --cask t3-code >/dev/null 2>&1; then
+    ok "T3 Code already installed"
+    T3_INSTALLED=1
+  elif brew install --cask t3-code; then
+    ok "T3 Code installed"
+    T3_INSTALLED=1
+  else
+    warn "T3 Code install failed (non-fatal). Download it manually: https://t3.codes/"
+  fi
+else
+  info "T3 Code skipped (add it later: brew install --cask t3-code)"
+fi
+else
+# ─── 4. VS Code (vscode path) ────────────────────────────
 step "4/8  VS Code"
 if command -v code >/dev/null 2>&1; then
   ok "'code' CLI already in PATH"
@@ -261,6 +352,7 @@ else
     warn "The rest of the installer will continue; re-run later if needed."
   fi
 fi
+fi  # end workbench branch (steps 4+5)
 
 # ─── 6. GitHub auth ──────────────────────────────────────
 step "6/8  GitHub login"
@@ -333,9 +425,17 @@ EOF
   fi
 fi
 
-info "opening VS Code at $WORKSPACE ..."
-code "$WORKSPACE" 2>/dev/null \
-  || warn "'code' command failed. Open VS Code → File → Open Folder → $WORKSPACE"
+if [ "$WORKBENCH" = "app" ]; then
+  info "opening the Claude app ..."
+  open -a "Claude" 2>/dev/null || warn "Could not open the Claude app. Start it from Applications."
+  if [ "$T3_INSTALLED" = "1" ]; then
+    open -a "T3 Code (Beta)" 2>/dev/null || warn "Could not open T3 Code. Start it from Applications."
+  fi
+else
+  info "opening VS Code at $WORKSPACE ..."
+  code "$WORKSPACE" 2>/dev/null \
+    || warn "'code' command failed. Open VS Code → File → Open Folder → $WORKSPACE"
+fi
 
 # ─── 8. Cockpit / existing-workspace auto-migration ──────
 step "8/8  Migration from any existing Claude Code workspace"
@@ -444,14 +544,31 @@ else
   fi
 fi
 
+if [ "$WORKBENCH" = "app" ]; then
+  NEXT_STEP="  Next step — in the Claude app:
+    1. Sign in with your aedifion account
+    2. Switch to the Code tab and select the folder $WORKSPACE
+    3. Type:  /onboard"
+  if [ "$T3_INSTALLED" = "1" ]; then
+    NEXT_STEP="$NEXT_STEP
+
+  Or in T3 Code: add the project $WORKSPACE,
+  start a thread with Claude and type /onboard.
+  (T3 Code uses the Claude Code CLI: run 'claude' once in a new
+  Terminal window to sign in first.)"
+  fi
+else
+  NEXT_STEP="  Next step — inside VS Code:
+    1. Open the Claude Code sidebar
+    2. Type:  /onboard"
+fi
+
 cat <<EOF
 
 ═══════════════════════════════════════════════════════════
   ✓ Installation complete.
 
-  Next step — inside VS Code:
-    1. Open the Claude Code sidebar
-    2. Type:  /onboard
+$NEXT_STEP
 
 ═══════════════════════════════════════════════════════════
 EOF
